@@ -1,9 +1,11 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Check,
   Copy,
   Gift,
   Heart,
+  Link2,
+  Loader2,
   MessageSquare,
   Pin,
   Play,
@@ -12,6 +14,7 @@ import {
   Send,
   Sparkles,
   Square,
+  Unplug,
   Users,
   Video,
   Volume2,
@@ -31,11 +34,17 @@ interface LiveStudioViewProps {
   isSimulating: boolean;
   simSpeed: "lambat" | "normal" | "ramai";
   sseConnected: boolean;
+  tiktokConnected: boolean;
+  tiktokConnecting: boolean;
+  tiktokError: string | null;
+  tiktokStatusNote: string | null;
   peakViewers: number;
   totalLikes: number;
   totalGifts: number;
   elapsedSeconds: number;
   voiceEnabled: boolean;
+  onConnectHost: (handle: string) => void;
+  onDisconnectHost: () => void;
   onToggleSimulation: () => void;
   onChangeSimSpeed: (speed: "lambat" | "normal" | "ramai") => void;
   onTriggerSingleSimEvent: () => void;
@@ -88,11 +97,17 @@ export function LiveStudioView({
   isSimulating,
   simSpeed,
   sseConnected,
+  tiktokConnected,
+  tiktokConnecting,
+  tiktokError,
+  tiktokStatusNote,
   peakViewers,
   totalLikes,
   totalGifts,
   elapsedSeconds,
   voiceEnabled,
+  onConnectHost,
+  onDisconnectHost,
   onToggleSimulation,
   onChangeSimSpeed,
   onTriggerSingleSimEvent,
@@ -107,6 +122,7 @@ export function LiveStudioView({
 }: LiveStudioViewProps) {
   const [filterStatus, setFilterStatus] = useState<"semua" | "replied" | "pending" | "skipped">("semua");
   const [searchQuery, setSearchQuery] = useState("");
+  const [hostHandleInput, setHostHandleInput] = useState(config.tiktokHandle);
   const [manualUser, setManualUser] = useState("sari_puspita");
   const [manualType, setManualType] = useState<LiveEventType>("comment");
   const [manualText, setManualText] = useState("");
@@ -115,6 +131,10 @@ export function LiveStudioView({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
   const [studioImgFailed, setStudioImgFailed] = useState(false);
+
+  useEffect(() => {
+    setHostHandleInput(config.tiktokHandle);
+  }, [config.tiktokHandle]);
 
   const pinnedProduct = useMemo(
     () => products.find((p) => p.pinnedInLive) || products[0],
@@ -265,13 +285,17 @@ export function LiveStudioView({
               {/* Top Overlay Metadata */}
               <div className="absolute top-3 left-3 right-3 flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 bg-slate-950/70 backdrop-blur-sm text-white px-2.5 py-1.5 rounded-lg text-xs font-medium">
-                  {isSimulating && (
+                  {(isSimulating || tiktokConnected) && (
                     <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse shrink-0" />
                   )}
                   <span className="truncate">{config.tiktokHandle}</span>
                   <span className="text-slate-400" aria-hidden="true">·</span>
                   <span className="font-mono tabular-nums text-slate-200">
-                    {isSimulating ? "SIARAN AKTIF" : "STANDBY"}
+                    {tiktokConnected
+                      ? "TERHUBUNG LIVE"
+                      : isSimulating
+                        ? "SIMULASI AKTIF"
+                        : "STANDBY"}
                   </span>
                 </div>
                 <span className="bg-slate-950/70 backdrop-blur-sm text-slate-100 px-2.5 py-1.5 rounded-lg text-xs font-mono tabular-nums">
@@ -301,6 +325,79 @@ export function LiveStudioView({
 
             {/* Control Deck */}
             <div className="p-4 space-y-4">
+              {/* Direct TikTok Host Connection */}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (tiktokConnected) {
+                    onDisconnectHost();
+                  } else {
+                    onConnectHost(hostHandleInput);
+                  }
+                }}
+                className="space-y-2.5 pb-4 border-b border-slate-100"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-semibold text-slate-900">
+                    Sambungkan Akun Host TikTok Live
+                  </label>
+                  <span className="text-xs text-slate-500">
+                    Bot otomatis aktif saat live
+                  </span>
+                </div>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={hostHandleInput}
+                    disabled={tiktokConnected || tiktokConnecting}
+                    onChange={(e) => setHostHandleInput(e.target.value)}
+                    placeholder="@username_host_tiktok"
+                    className="flex-1 min-w-0 px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg font-mono focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 disabled:opacity-60"
+                  />
+                  {tiktokConnected ? (
+                    <button
+                      type="submit"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Unplug className="w-3.5 h-3.5" />
+                      <span>Putuskan</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="submit"
+                      disabled={tiktokConnecting || !hostHandleInput.trim()}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-rose-600 rounded-lg hover:bg-rose-700 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      {tiktokConnecting ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Link2 className="w-3.5 h-3.5" />
+                      )}
+                      <span>{tiktokConnecting ? "Menghubungkan..." : "Hubungkan & Live"}</span>
+                    </button>
+                  )}
+                </div>
+
+                {tiktokStatusNote && !tiktokError && (
+                  <p className="text-xs text-emerald-700">{tiktokStatusNote}</p>
+                )}
+
+                {tiktokError && (
+                  <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg space-y-2">
+                    <p className="text-xs text-amber-900 leading-relaxed">{tiktokError}</p>
+                    {!isSimulating && (
+                      <button
+                        type="button"
+                        onClick={onToggleSimulation}
+                        className="text-xs font-medium text-rose-700 hover:text-rose-900 underline underline-offset-2"
+                      >
+                        Jalankan Mode Simulasi Live sekarang
+                      </button>
+                    )}
+                  </div>
+                )}
+              </form>
+
               <div className="flex items-center justify-between gap-3">
                 <div>
                   <p className="text-sm font-medium text-slate-900">Balas Komentar Otomatis</p>

@@ -78,6 +78,10 @@ export default function App() {
   const [totalLikes, setTotalLikes] = useState(1280);
   const [totalGifts, setTotalGifts] = useState(0);
   const [voiceEnabled, setVoiceEnabled] = useState(false);
+  const [tiktokConnected, setTiktokConnected] = useState(false);
+  const [tiktokConnecting, setTiktokConnecting] = useState(false);
+  const [tiktokError, setTiktokError] = useState<string | null>(null);
+  const [tiktokStatusNote, setTiktokStatusNote] = useState<string | null>(null);
 
   // Summary state
   const [summary, setSummary] = useState<ViewerSummaryData | null>(null);
@@ -370,12 +374,52 @@ export default function App() {
     [triggerAiReply]
   );
 
-  // Real-time SSE listener for external TikTok webhook bridges
+  // Real-time SSE listener for direct TikTok host connection & external webhook bridges
   useEffect(() => {
     const evtSource = new EventSource(`/api/stream/events?roomId=${encodeURIComponent(roomId)}`);
 
     evtSource.addEventListener("connected", () => {
       setSseConnected(true);
+    });
+
+    evtSource.addEventListener("metrics", (event) => {
+      try {
+        const payload = JSON.parse((event as MessageEvent).data) as {
+          likeDelta?: number;
+          viewerCount?: number;
+        };
+        if (typeof payload.likeDelta === "number" && payload.likeDelta > 0) {
+          setTotalLikes((l) => l + payload.likeDelta!);
+        }
+        if (typeof payload.viewerCount === "number" && payload.viewerCount > 0) {
+          setPeakViewers((v) => Math.max(v, payload.viewerCount!));
+        }
+      } catch {
+        // Ignore malformed metrics event
+      }
+    });
+
+    evtSource.addEventListener("tiktok_status", (event) => {
+      try {
+        const payload = JSON.parse((event as MessageEvent).data) as {
+          connected: boolean;
+          uniqueId?: string | null;
+          viewerCount?: number;
+          reason?: string;
+        };
+        setTiktokConnected(Boolean(payload.connected));
+        if (payload.connected && payload.uniqueId) {
+          setTiktokError(null);
+          setTiktokStatusNote(`Terhubung langsung ke siaran @${payload.uniqueId}`);
+          if (typeof payload.viewerCount === "number" && payload.viewerCount > 0) {
+            setPeakViewers((v) => Math.max(v, payload.viewerCount!));
+          }
+        } else if (payload.reason) {
+          setTiktokStatusNote(payload.reason);
+        }
+      } catch {
+        // Ignore malformed status event
+      }
     });
 
     evtSource.onmessage = (event) => {
@@ -403,23 +447,27 @@ export default function App() {
     };
   }, [roomId, enqueueIncomingEvent]);
 
-  // Simulation timer
+  // Live session elapsed timer (runs during direct TikTok Live OR simulation)
   useEffect(() => {
-    if (!isSimulating) return;
-
+    if (!isSimulating && !tiktokConnected) return;
     const elapsedTimer = setInterval(() => {
       setElapsedSeconds((s) => s + 1);
-      setTotalLikes((l) => l + Math.floor(Math.random() * 5) + 1);
     }, 1000);
+    return () => clearInterval(elapsedTimer);
+  }, [isSimulating, tiktokConnected]);
+
+  // Simulation comment wave timer
+  useEffect(() => {
+    if (!isSimulating) return;
 
     const intervalMs =
       simSpeed === "ramai" ? 2200 : simSpeed === "normal" ? 4000 : 6500;
 
-    // Emit one immediately when simulation starts
     const emitNext = () => {
       const idx = simCursorRef.current % SIMULATED_VIEWER_SCRIPT.length;
       simCursorRef.current += 1;
       enqueueIncomingEvent(SIMULATED_VIEWER_SCRIPT[idx], "simulator");
+      setTotalLikes((l) => l + Math.floor(Math.random() * 5) + 1);
     };
 
     if (commentsRef.current.length === 0) {
@@ -429,7 +477,6 @@ export default function App() {
     const simTimer = setInterval(emitNext, intervalMs);
 
     return () => {
-      clearInterval(elapsedTimer);
       clearInterval(simTimer);
     };
   }, [isSimulating, simSpeed, enqueueIncomingEvent]);
@@ -493,6 +540,102 @@ export default function App() {
       ...config,
       autoReplyEnabled: !config.autoReplyEnabled,
     });
+  };
+
+  const ensureBotAutoActive = useCallback(
+    async (overrideHandle?: string) => {
+      const normalizedHandle = overrideHandle
+        ? `@${overrideHandle.replace(/^@+/, "")}`
+        : configRef.current.tiktokHandle;
+      const nextConfig: BotWorkspaceConfig = {
+        ...configRef.current,
+        tiktokHandle: normalizedHandle,
+        autoReplyEnabled: true,
+      };
+      configRef.current = nextConfig;
+      setConfig(nextConfig);
+
+      if (user) {
+        const path = `workspaces/${user.uid}`;
+        try {
+          await updateDoc(doc(db, "workspaces", user.uid), {
+            tiktokHandle: nextConfig.tiktokHandle,
+            autoReplyEnabled: true,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.UPDATE, path);
+        }
+      }
+    },
+    [user]
+  );
+
+  const handleToggleSimulation = () => {
+    setIsSimulating((prev) => {
+      const next = !prev;
+      if (next) {
+        setTiktokError(null);
+        void ensureBotAutoActive();
+      }
+      return next;
+    });
+  };
+
+  const handleConnectHost = async (handleInput: string) => {
+    const clean = handleInput.trim().replace(/^@+/, "");
+    if (!clean) {
+      setTiktokError("Masukkan username akun TikTok host terlebih dahulu.");
+      return;
+    }
+
+    setTiktokConnecting(true);
+    setTiktokError(null);
+    setTiktokStatusNote(null);
+
+    // Bot auto-activates immediately when starting live with host account
+    await ensureBotAutoActive(clean);
+
+    try {
+      const response = await fetch("/api/tiktok/connect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ roomId, uniqueId: clean }),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || "Gagal terhubung ke siaran langsung TikTok.");
+      }
+
+      setIsSimulating(false);
+      setTiktokConnected(true);
+      setTiktokStatusNote(`Terhubung langsung ke siaran @${data.uniqueId || clean}. Bot auto-balas aktif.`);
+      if (typeof data.viewerCount === "number" && data.viewerCount > 0) {
+        setPeakViewers((v) => Math.max(v, data.viewerCount));
+      }
+    } catch (err) {
+      setTiktokConnected(false);
+      setTiktokError(
+        err instanceof Error ? err.message : "Gagal menghubungkan akun TikTok Live."
+      );
+    } finally {
+      setTiktokConnecting(false);
+    }
+  };
+
+  const handleDisconnectHost = async () => {
+    try {
+      await fetch("/api/tiktok/disconnect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ roomId }),
+      });
+    } catch {
+      // Ignore disconnect network errors
+    } finally {
+      setTiktokConnected(false);
+      setTiktokStatusNote("Koneksi live host diputuskan.");
+    }
   };
 
   const handleSaveProduct = async (
@@ -887,7 +1030,7 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   setActiveTab("studio");
-                  setIsSimulating((prev) => !prev);
+                  handleToggleSimulation();
                 }}
                 className="px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
               >
@@ -953,14 +1096,23 @@ export default function App() {
               isSimulating={isSimulating}
               simSpeed={simSpeed}
               sseConnected={sseConnected}
+              tiktokConnected={tiktokConnected}
+              tiktokConnecting={tiktokConnecting}
+              tiktokError={tiktokError}
+              tiktokStatusNote={tiktokStatusNote}
               peakViewers={peakViewers}
               totalLikes={totalLikes}
               totalGifts={totalGifts}
               elapsedSeconds={elapsedSeconds}
               voiceEnabled={voiceEnabled}
-              onToggleSimulation={() => setIsSimulating((prev) => !prev)}
+              onConnectHost={(handle) => void handleConnectHost(handle)}
+              onDisconnectHost={() => void handleDisconnectHost()}
+              onToggleSimulation={handleToggleSimulation}
               onChangeSimSpeed={setSimSpeed}
               onTriggerSingleSimEvent={() => {
+                if (!configRef.current.autoReplyEnabled) {
+                  void ensureBotAutoActive();
+                }
                 const idx = simCursorRef.current % SIMULATED_VIEWER_SCRIPT.length;
                 simCursorRef.current += 1;
                 enqueueIncomingEvent(SIMULATED_VIEWER_SCRIPT[idx], "simulator");

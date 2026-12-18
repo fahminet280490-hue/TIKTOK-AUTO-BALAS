@@ -4,6 +4,11 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import { GoogleGenAI } from "@google/genai";
+import {
+  ControlEvent,
+  TikTokLiveConnection,
+  WebcastEvent,
+} from "tiktok-live-connector";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -78,13 +83,31 @@ interface SummaryRequestBody {
   products?: ProductInput[];
 }
 
-// In-memory SSE subscribers keyed by roomId so external TikTok webhook bridges can stream live comments
+// In-memory SSE subscribers keyed by roomId so external TikTok webhook bridges and direct connectors can stream live comments
 const sseClients = new Map<string, Set<express.Response>>();
+
+const activeTikTokConnections = new Map<
+  string,
+  { connection: TikTokLiveConnection; uniqueId: string }
+>();
 
 function broadcastRoomEvent(roomId: string, payload: IncomingCommentPayload): void {
   const clients = sseClients.get(roomId);
   if (!clients) return;
   const serialized = `data: ${JSON.stringify(payload)}\n\n`;
+  for (const res of clients) {
+    res.write(serialized);
+  }
+}
+
+function broadcastNamedEvent(
+  roomId: string,
+  eventName: "metrics" | "tiktok_status",
+  data: Record<string, unknown>
+): void {
+  const clients = sseClients.get(roomId);
+  if (!clients) return;
+  const serialized = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
   for (const res of clients) {
     res.write(serialized);
   }
@@ -199,6 +222,172 @@ async function createServer(): Promise<void> {
 
     broadcastRoomEvent(roomId, eventPayload);
     res.json({ accepted: true, event: eventPayload });
+  });
+
+  // Direct TikTok Host Account Live Connection
+  app.get("/api/tiktok/status", (req, res) => {
+    const roomId = typeof req.query.roomId === "string" && req.query.roomId.trim()
+      ? req.query.roomId.trim().slice(0, 128)
+      : "default";
+    const active = activeTikTokConnections.get(roomId);
+    res.json({
+      connected: Boolean(active),
+      uniqueId: active?.uniqueId || null,
+    });
+  });
+
+  app.post("/api/tiktok/disconnect", async (req, res) => {
+    const body = (req.body || {}) as { roomId?: string };
+    const roomId = typeof body.roomId === "string" && body.roomId.trim()
+      ? body.roomId.trim().slice(0, 128)
+      : "default";
+
+    const existing = activeTikTokConnections.get(roomId);
+    if (existing) {
+      try {
+        await existing.connection.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+      activeTikTokConnections.delete(roomId);
+    }
+
+    broadcastNamedEvent(roomId, "tiktok_status", {
+      connected: false,
+      uniqueId: null,
+      reason: "Koneksi host diputuskan oleh operator.",
+    });
+
+    res.json({ disconnected: true });
+  });
+
+  app.post("/api/tiktok/connect", async (req, res) => {
+    const body = (req.body || {}) as { roomId?: string; uniqueId?: string };
+    const roomId = typeof body.roomId === "string" && body.roomId.trim()
+      ? body.roomId.trim().slice(0, 128)
+      : "default";
+    const rawHandle = typeof body.uniqueId === "string" ? body.uniqueId.trim() : "";
+    const uniqueId = rawHandle.replace(/^@+/, "").slice(0, 60);
+
+    if (!uniqueId) {
+      res.status(400).json({ error: "Username host TikTok wajib diisi (contoh: @namatoko)." });
+      return;
+    }
+
+    // Close any prior connection for this room
+    const prior = activeTikTokConnections.get(roomId);
+    if (prior) {
+      try {
+        await prior.connection.disconnect();
+      } catch {
+        // Ignore cleanup failure
+      }
+      activeTikTokConnections.delete(roomId);
+    }
+
+    const connection = new TikTokLiveConnection(uniqueId, {
+      processInitialData: false,
+    });
+
+    connection.on(WebcastEvent.CHAT, (data) => {
+      const userObj = data.user as { uniqueId?: string; nickname?: string } | undefined;
+      const username = userObj?.uniqueId || userObj?.nickname || "penonton_tiktok";
+      const rawText = (data as { comment?: string; content?: string }).comment || data.content || "";
+      if (!rawText.trim()) return;
+
+      broadcastRoomEvent(roomId, {
+        id: `tt_chat_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        username,
+        text: rawText.trim().slice(0, 500),
+        eventType: "comment",
+        timestamp: new Date().toISOString(),
+      });
+    });
+
+    connection.on(WebcastEvent.GIFT, (data) => {
+      const giftObj = data.gift as { name?: string; diamondCount?: number; streakable?: boolean } | undefined;
+      if (giftObj?.streakable && !data.repeatEnd) return;
+      const userObj = data.user as { uniqueId?: string; nickname?: string } | undefined;
+      const username = userObj?.uniqueId || userObj?.nickname || "penonton_tiktok";
+      const giftName = giftObj?.name || "Hadiah";
+      const coins = Number(giftObj?.diamondCount || 1) * Math.max(1, Number(data.repeatCount || 1));
+
+      broadcastRoomEvent(roomId, {
+        id: `tt_gift_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        username,
+        text: `Mengirim ${giftName} (${data.repeatCount || 1}x)`,
+        eventType: "gift",
+        giftName,
+        giftCoins: coins,
+        timestamp: new Date().toISOString(),
+      });
+    });
+
+    connection.on(WebcastEvent.LIKE, (data) => {
+      const likeCount = Number((data as { likeCount?: number; totalLikeCount?: number }).likeCount || 1);
+      broadcastNamedEvent(roomId, "metrics", {
+        likeDelta: likeCount,
+      });
+    });
+
+    connection.on(WebcastEvent.ROOM_USER, (data) => {
+      const viewers = Number((data as { total?: string | number; viewerCount?: number }).total || (data as { viewerCount?: number }).viewerCount || 0);
+      if (viewers > 0) {
+        broadcastNamedEvent(roomId, "metrics", { viewerCount: viewers });
+      }
+    });
+
+    connection.on(WebcastEvent.STREAM_END, () => {
+      activeTikTokConnections.delete(roomId);
+      broadcastNamedEvent(roomId, "tiktok_status", {
+        connected: false,
+        uniqueId,
+        reason: `Siaran langsung @${uniqueId} telah berakhir.`,
+      });
+    });
+
+    connection.on(ControlEvent.DISCONNECTED, () => {
+      if (activeTikTokConnections.get(roomId)?.connection === connection) {
+        activeTikTokConnections.delete(roomId);
+        broadcastNamedEvent(roomId, "tiktok_status", {
+          connected: false,
+          uniqueId,
+          reason: `Koneksi ke siaran @${uniqueId} terputus.`,
+        });
+      }
+    });
+
+    try {
+      const state = await connection.connect();
+      activeTikTokConnections.set(roomId, { connection, uniqueId });
+
+      const roomViewerCount = Number(
+        (state.roomInfo as { user_count?: number } | null)?.user_count || 0
+      );
+
+      broadcastNamedEvent(roomId, "tiktok_status", {
+        connected: true,
+        uniqueId,
+        roomId: state.roomId,
+        viewerCount: roomViewerCount,
+      });
+
+      res.json({
+        connected: true,
+        uniqueId,
+        tiktokRoomId: state.roomId,
+        viewerCount: roomViewerCount,
+      });
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      let friendly = `Gagal terhubung ke @${uniqueId}: ${rawMsg}`;
+      if (/offline|not live|UserOfflineError|LIVE_NOT_FOUND|room/i.test(rawMsg)) {
+        friendly = `Akun @${uniqueId} sedang tidak live di TikTok saat ini. Pastikan akun sedang siaran langsung, atau gunakan Mode Simulasi Live untuk uji coba.`;
+      } else if (/SignAPI|signature|429|rate limit|euler/i.test(rawMsg)) {
+        friendly = `Koneksi langsung ke server TikTok sedang dibatasi sementara (${rawMsg}). Anda tetap dapat menggunakan Webhook Bridge atau Mode Simulasi Live.`;
+      }
+      res.status(400).json({ error: friendly, details: rawMsg });
+    }
   });
 
   // Auto-reply endpoint powered by Gemini Interactions API
