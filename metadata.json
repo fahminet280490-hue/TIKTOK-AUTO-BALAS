@@ -1,0 +1,6 @@
+{
+  "name": "BalasLive",
+  "description": "Bot asisten TikTok Live streaming untuk membalas komentar penonton secara otomatis dan menyusun ringkasan interaksi real-time.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

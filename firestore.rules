@@ -1,0 +1,202 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Primitives
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isWorkspaceOwner(workspaceId) {
+      return isSignedIn() && workspaceId == request.auth.uid;
+    }
+
+    function parentWorkspaceExists(workspaceId) {
+      return exists(/databases/$(database)/documents/workspaces/$(workspaceId)) &&
+        get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId == request.auth.uid;
+    }
+
+    // Validation Blueprints
+    function isValidWorkspace(data) {
+      return data.keys().hasAll([
+        'ownerId', 'storeName', 'hostName', 'tiktokHandle',
+        'personaTone', 'autoReplyEnabled', 'replyDelayMs',
+        'customInstructions', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'ownerId', 'storeName', 'hostName', 'tiktokHandle',
+        'personaTone', 'autoReplyEnabled', 'replyDelayMs',
+        'customInstructions', 'createdAt', 'updatedAt'
+      ]) &&
+      data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid &&
+      data.storeName is string && data.storeName.size() >= 1 && data.storeName.size() <= 80 &&
+      data.hostName is string && data.hostName.size() >= 1 && data.hostName.size() <= 80 &&
+      data.tiktokHandle is string && data.tiktokHandle.size() >= 1 && data.tiktokHandle.size() <= 60 &&
+      data.personaTone is string && data.personaTone in ['ramah', 'energik', 'profesional', 'santai'] &&
+      data.autoReplyEnabled is bool &&
+      data.replyDelayMs is int && data.replyDelayMs >= 0 && data.replyDelayMs <= 15000 &&
+      data.customInstructions is string && data.customInstructions.size() <= 1000 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidProduct(data) {
+      return data.keys().hasAll([
+        'ownerId', 'name', 'sku', 'price', 'promoPrice',
+        'stock', 'highlights', 'pinnedInLive', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'ownerId', 'name', 'sku', 'price', 'promoPrice',
+        'stock', 'highlights', 'pinnedInLive', 'createdAt', 'updatedAt'
+      ]) &&
+      data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid &&
+      data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+      data.sku is string && data.sku.size() >= 1 && data.sku.size() <= 40 &&
+      (data.price is int || data.price is float) && data.price >= 0 &&
+      (data.promoPrice is int || data.promoPrice is float) && data.promoPrice >= 0 &&
+      data.stock is int && data.stock >= 0 &&
+      data.highlights is string && data.highlights.size() <= 500 &&
+      data.pinnedInLive is bool &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidLiveSession(data) {
+      return data.keys().hasAll([
+        'ownerId', 'title', 'tiktokHandle', 'status',
+        'totalComments', 'autoRepliedCount', 'totalLikes',
+        'totalGifts', 'peakViewers', 'summaryText',
+        'sentimentSummary', 'topQuestionsText', 'actionItemsText',
+        'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'ownerId', 'title', 'tiktokHandle', 'status',
+        'totalComments', 'autoRepliedCount', 'totalLikes',
+        'totalGifts', 'peakViewers', 'summaryText',
+        'sentimentSummary', 'topQuestionsText', 'actionItemsText',
+        'createdAt', 'updatedAt'
+      ]) &&
+      data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid &&
+      data.title is string && data.title.size() >= 1 && data.title.size() <= 140 &&
+      data.tiktokHandle is string && data.tiktokHandle.size() >= 1 && data.tiktokHandle.size() <= 60 &&
+      data.status is string && data.status in ['active', 'completed'] &&
+      data.totalComments is int && data.totalComments >= 0 &&
+      data.autoRepliedCount is int && data.autoRepliedCount >= 0 &&
+      data.totalLikes is int && data.totalLikes >= 0 &&
+      data.totalGifts is int && data.totalGifts >= 0 &&
+      data.peakViewers is int && data.peakViewers >= 0 &&
+      data.summaryText is string && data.summaryText.size() <= 4000 &&
+      data.sentimentSummary is string && data.sentimentSummary.size() <= 600 &&
+      data.topQuestionsText is string && data.topQuestionsText.size() <= 2000 &&
+      data.actionItemsText is string && data.actionItemsText.size() <= 2000 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceProductCreate(workspaceId, data) {
+      return isValidProduct(data) &&
+        data.createdAt == request.time &&
+        data.updatedAt == request.time &&
+        parentWorkspaceExists(workspaceId);
+    }
+
+    match /workspaces/{workspaceId} {
+      allow get: if isValidId(workspaceId) && isWorkspaceOwner(workspaceId);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+
+      allow create: if isSignedIn() &&
+        isValidId(workspaceId) &&
+        workspaceId == request.auth.uid &&
+        isValidWorkspace(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn() &&
+        isValidId(workspaceId) &&
+        isWorkspaceOwner(workspaceId) &&
+        isValidWorkspace(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'storeName', 'hostName', 'tiktokHandle', 'personaTone',
+          'autoReplyEnabled', 'replyDelayMs', 'customInstructions', 'updatedAt'
+        ]);
+
+      allow delete: if isValidId(workspaceId) && isWorkspaceOwner(workspaceId);
+
+      match /products/{productId} {
+        allow get: if isValidId(workspaceId) && isValidId(productId) && isWorkspaceOwner(workspaceId);
+        allow list: if isValidId(workspaceId) && isWorkspaceOwner(workspaceId) && existing().ownerId == request.auth.uid;
+
+        allow create: if isSignedIn() &&
+          isValidId(workspaceId) &&
+          isValidId(productId) &&
+          workspaceId == request.auth.uid &&
+          isValidWorkspaceProductCreate(workspaceId, incoming());
+
+        allow update: if isSignedIn() &&
+          isValidId(workspaceId) &&
+          isValidId(productId) &&
+          isWorkspaceOwner(workspaceId) &&
+          isValidProduct(incoming()) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'sku', 'price', 'promoPrice', 'stock', 'highlights', 'pinnedInLive', 'updatedAt'
+          ]);
+
+        allow delete: if isValidId(workspaceId) && isValidId(productId) && isWorkspaceOwner(workspaceId);
+      }
+
+      match /sessions/{sessionId} {
+        allow get: if isValidId(workspaceId) && isValidId(sessionId) && isWorkspaceOwner(workspaceId);
+        allow list: if isValidId(workspaceId) && isWorkspaceOwner(workspaceId) && existing().ownerId == request.auth.uid;
+
+        allow create: if isSignedIn() &&
+          isValidId(workspaceId) &&
+          isValidId(sessionId) &&
+          workspaceId == request.auth.uid &&
+          isValidLiveSession(incoming()) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          parentWorkspaceExists(workspaceId);
+
+        allow update: if isSignedIn() &&
+          isValidId(workspaceId) &&
+          isValidId(sessionId) &&
+          isWorkspaceOwner(workspaceId) &&
+          existing().status != 'completed' &&
+          isValidLiveSession(incoming()) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'tiktokHandle', 'status', 'totalComments', 'autoRepliedCount',
+            'totalLikes', 'totalGifts', 'peakViewers', 'summaryText',
+            'sentimentSummary', 'topQuestionsText', 'actionItemsText', 'updatedAt'
+          ]);
+
+        allow delete: if isValidId(workspaceId) && isValidId(sessionId) && isWorkspaceOwner(workspaceId);
+      }
+    }
+  }
+}
