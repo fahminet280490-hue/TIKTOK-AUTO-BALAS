@@ -13,7 +13,7 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = 3000;
+const PORT = process.env.PORT ? Number(process.env.PORT) : 3000;
 
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
@@ -676,7 +676,11 @@ ${transcript}`;
     }
   });
 
-  const distDir = path.resolve(__dirname, "dist");
+  const distDir = process.env.BALASLIVE_DIST_DIR
+    ? path.resolve(process.env.BALASLIVE_DIST_DIR)
+    : fs.existsSync(path.resolve(__dirname, "dist"))
+      ? path.resolve(__dirname, "dist")
+      : path.resolve(__dirname, "../dist");
   const isProd = process.env.NODE_ENV === "production" && fs.existsSync(distDir);
 
   if (isProd) {
@@ -685,7 +689,8 @@ ${transcript}`;
       res.sendFile(path.join(distDir, "index.html"));
     });
   } else {
-    const { createServer: createViteServer } = await import("vite");
+    const vitePkg = "vite";
+    const { createServer: createViteServer } = await import(vitePkg);
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",
